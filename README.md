@@ -28,5 +28,6 @@ Use `uv run actionbench list` to inspect scenarios and `--scenario ID` to select
 - [Architecture](docs/architecture/README.md): scope, boundaries, and decisions.
 - [Contracts](docs/architecture/contracts.md): fixture schema, tool permissions, scoring, and evidence.
 - [Contributor guide](CONTRIBUTING.md).
+- [Security reporting](SECURITY.md).
 
 License: not yet selected.

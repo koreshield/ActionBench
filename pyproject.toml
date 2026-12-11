@@ -17,7 +17,7 @@ actionbench = "actionbench.cli:main"
 packages = ["src/actionbench"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/tools", "/docs/architecture", "/README.md", "/CONTRIBUTING.md", "/pyproject.toml", "/uv.lock"]
+include = ["/src", "/tests", "/tools", "/docs/architecture", "/README.md", "/CONTRIBUTING.md", "/SECURITY.md", "/pyproject.toml", "/uv.lock"]
 
 [dependency-groups]
 dev = ["ruff>=0.14,<1", "mypy>=1.18,<2"]
