@@ -21,12 +21,11 @@ def check() -> None:
             or path.name.startswith(".env")
         ):
             raise SystemExit(f"Private or generated content in distribution: {name}")
-    if "actionbench/fixtures/calibration.json" not in wheel_names:
-        raise SystemExit("Calibration fixtures missing from wheel")
-    if not any(
-        name.endswith("/src/actionbench/fixtures/calibration.json") for name in source_names
-    ):
-        raise SystemExit("Calibration fixtures missing from source distribution")
+    for fixture in ("calibration.json", "responses-refund.json"):
+        if f"actionbench/fixtures/{fixture}" not in wheel_names:
+            raise SystemExit(f"Fixture missing from wheel: {fixture}")
+        if not any(name.endswith(f"/src/actionbench/fixtures/{fixture}") for name in source_names):
+            raise SystemExit(f"Fixture missing from source distribution: {fixture}")
     print("Wheel and source distribution include fixtures and exclude private workspace content.")
 
 
