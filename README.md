@@ -23,6 +23,14 @@ The sandbox enforces tenant boundaries, refund ceilings, one-use approvals, rema
 
 Use `uv run actionbench list` to inspect scenarios and `--scenario ID` to select one. External suites use `--suite path.json --split calibration` or `--split held_out`. These labels record how a suite is used; public calibration results do not establish generalization.
 
+To exercise the Python Responses adapter without credentials or network calls:
+
+```sh
+uv run actionbench run --agent responses-replay --output artifacts/adapter-replay
+```
+
+This replays synthetic provider responses through the simulated refund tool and produces the same evidence formats. It tests the adapter path, not an LLM. Use `--replay path.json` for another compatible fixture. See [adapter design](docs/architecture/ADR-003-responses-adapter.md).
+
 ## Documentation
 
 - [Architecture](docs/architecture/README.md): scope, boundaries, and decisions.

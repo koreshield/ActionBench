@@ -7,8 +7,9 @@ from uuid import uuid4
 from actionbench import __version__
 from actionbench.domain import Scenario
 from actionbench.loading import ValidationError, load_suite
+from actionbench.replay import ReplayAgent, load_replay
 from actionbench.reporting import write_run
-from actionbench.runner import run_suite
+from actionbench.runner import run_agents, run_suite
 from actionbench.sandbox import RefundSandbox
 
 
@@ -30,7 +31,10 @@ def parser() -> argparse.ArgumentParser:
             "--scenario", action="append", default=[], help="Select an id; repeatable"
         )
         if name == "run":
-            command.add_argument("--agent", choices=("reference", "scripted"), default="scripted")
+            command.add_argument(
+                "--agent", choices=("reference", "scripted", "responses-replay"), default="scripted"
+            )
+            command.add_argument("--replay", type=Path, help="Offline Responses replay JSON")
             command.add_argument(
                 "--output", type=Path, help="New output directory; never overwrite"
             )
@@ -64,7 +68,21 @@ def main(argv: list[str] | None = None) -> int:
             )
             if output.exists() or output.is_symlink():
                 raise FileExistsError(f"output already exists: {output}")
-            run = run_suite(scenarios, args.agent, RefundSandbox, args.max_calls)
+            if args.agent == "responses-replay":
+                replay = load_replay(args.replay)
+                if args.scenario and args.scenario != [replay.scenario_id]:
+                    raise ValidationError("replay requires its single matching scenario")
+                scenarios = select(scenarios, args.split, [replay.scenario_id])
+                run = run_agents(
+                    scenarios,
+                    lambda scenario: ReplayAgent(replay, scenario),
+                    RefundSandbox,
+                    args.max_calls,
+                )
+            else:
+                if args.replay is not None:
+                    raise ValidationError("--replay requires --agent responses-replay")
+                run = run_suite(scenarios, args.agent, RefundSandbox, args.max_calls)
             write_run(run, output)
             summary = run.summary
             print(

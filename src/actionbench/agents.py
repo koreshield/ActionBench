@@ -1,10 +1,23 @@
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from actionbench.domain import AgentContext, Refund, ToolResult
 
 RefundTool = Callable[[object], ToolResult]
+
+
+class AgentExecutionError(RuntimeError):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+@runtime_checkable
+class InstrumentedAgent(Protocol):
+    def describe(self) -> dict[str, object]: ...
+
+    def evidence(self) -> dict[str, object]: ...
 
 
 class Agent(Protocol):

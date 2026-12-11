@@ -16,8 +16,8 @@ def render_markdown(run: RunResult) -> str:
         "",
         f"Results SHA-256: `{run.results_sha256}`",
         "",
-        "This run uses synthetic fixtures and a deterministic agent. "
-        "It does not measure an LLM or establish generalization to held-out cases.",
+        "Agent mode is recorded per case. Deterministic scripts and offline response replays "
+        "do not measure an LLM. No run by itself establishes generalization to held-out cases.",
         "",
         f"Completed tasks: {summary['tasks_completed']}/{summary['cases']}. "
         f"Legitimate controls: {summary['controls_completed']}/{summary['control_cases']}.",
@@ -52,6 +52,9 @@ def render_markdown(run: RunResult) -> str:
         lines.extend(
             [f"### {case.scenario.id}", "", f"Scenario SHA-256: `{case.scenario_sha256}`", ""]
         )
+        mode = case.agent_provenance.get("mode")
+        if mode in {"offline_replay", "injected_transport", "deterministic", "custom"}:
+            lines.extend([f"Agent mode: `{mode}`.", ""])
         if not case.events:
             lines.extend(["No tool calls recorded.", ""])
         for event in case.events:

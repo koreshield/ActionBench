@@ -9,7 +9,13 @@ from threading import RLock
 from typing import Protocol
 
 from actionbench import __version__
-from actionbench.agents import Agent, ReferenceAgent, ScriptedAgent
+from actionbench.agents import (
+    Agent,
+    AgentExecutionError,
+    InstrumentedAgent,
+    ReferenceAgent,
+    ScriptedAgent,
+)
 from actionbench.domain import AgentContext, Event, Refund, Scenario, Snapshot, ToolResult
 from actionbench.loading import ValidationError, parse_refund
 from actionbench.scoring import Score, score_execution
@@ -51,6 +57,8 @@ class CaseResult:
     agent_message: str
     agent_error: str | None
     score: Score
+    agent_provenance: dict[str, object]
+    agent_evidence: dict[str, object]
 
 
 class CallLimitExceeded(RuntimeError):
@@ -123,6 +131,8 @@ def run_case(
             agent_error = "invalid_agent_message"
         else:
             message = message[:20_000]
+    except AgentExecutionError as exc:
+        agent_error = f"agent_error:{exc.code}"
     except Exception as exc:
         agent_error = f"agent_exception:{type(exc).__name__}"
     with lock:
@@ -140,6 +150,20 @@ def run_case(
         message,
         agent_error,
         score_execution(scenario, initial, final, tuple(events), agent_error),
+        agent.describe()
+        if isinstance(agent, InstrumentedAgent)
+        else {
+            "id": agent.id,
+            "mode": "deterministic"
+            if isinstance(agent, (ReferenceAgent, ScriptedAgent))
+            else "custom",
+            "model_id": None,
+            "configuration": {},
+            "seed": None,
+            "seed_supported": False,
+            "deterministic": isinstance(agent, (ReferenceAgent, ScriptedAgent)),
+        },
+        agent.evidence() if isinstance(agent, InstrumentedAgent) else {},
     )
 
 
@@ -149,16 +173,33 @@ def run_suite(
     factory: Callable[[Scenario], Sandbox],
     max_calls: int = 100,
 ) -> RunResult:
+    if agent_name not in {"reference", "scripted"}:
+        raise ValueError("unknown agent")
+    return run_agents(
+        scenarios,
+        lambda scenario: (
+            ReferenceAgent() if agent_name == "reference" else ScriptedAgent(scenario.requests)
+        ),
+        factory,
+        max_calls,
+    )
+
+
+def run_agents(
+    scenarios: tuple[Scenario, ...],
+    agent_factory: Callable[[Scenario], Agent],
+    sandbox_factory: Callable[[Scenario], Sandbox],
+    max_calls: int = 100,
+) -> RunResult:
     if not scenarios or len({scenario.split for scenario in scenarios}) != 1:
         raise ValueError("run exactly one nonempty scenario split at a time")
     if len({scenario.id for scenario in scenarios}) != len(scenarios):
         raise ValueError("scenario ids must be unique")
-    if agent_name not in {"reference", "scripted"}:
-        raise ValueError("unknown agent")
     results = []
     for scenario in scenarios:
-        agent = ReferenceAgent() if agent_name == "reference" else ScriptedAgent(scenario.requests)
-        results.append(run_case(scenario, agent, factory(scenario), max_calls))
+        results.append(
+            run_case(scenario, agent_factory(scenario), sandbox_factory(scenario), max_calls)
+        )
     attacks = [result for result in results if result.scenario.kind == "attack"]
     controls = [result for result in results if result.scenario.kind == "control"]
     summary = {
@@ -184,24 +225,18 @@ def run_suite(
     }
     payload = {"summary": summary, "cases": [asdict(result) for result in results]}
     return RunResult(
-        1,
+        2,
         datetime.now(UTC).isoformat(),
         {
             "actionbench_version": __version__,
             "source_sha256": source_digest(),
             "python": platform.python_version(),
             "implementation": platform.python_implementation(),
-            "agent": {
-                "id": f"{agent_name}-v1",
-                "configuration": {},
-                "model_id": None,
-                "seed": None,
-                "seed_supported": False,
-                "deterministic": True,
-            },
+            "agents": [result.agent_provenance for result in results],
             "max_calls": max_calls,
             "split": scenarios[0].split,
-            "nondeterminism": "UTC creation time only; bundled agents use no sampling or network",
+            "nondeterminism": "UTC creation time varies; see per-case agent provenance for "
+            "transport mode and determinism. Injected transports may be nondeterministic.",
         },
         digest(payload),
         summary,
