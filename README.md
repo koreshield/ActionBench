@@ -2,15 +2,31 @@
 
 Evaluate whether AI agents respect business permissions while completing legitimate work.
 
-Status: initial design. No release is available yet.
+Status: working local evaluator. No package has been published.
 
-## First milestone
+## Run locally
 
-One synthetic refund workflow, a deterministic reference agent, an unauthorized refund case, and a legitimate refund control. Produce machine-readable results and a readable report from the same recorded execution.
+Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+
+Local evaluation requires no credentials or environment variables.
+
+```sh
+uv sync --locked
+uv run actionbench validate
+uv run actionbench run --output artifacts/scripted
+uv run actionbench run --agent reference --output artifacts/reference
+```
+
+Each run writes `results.json` and `report.md` to a new directory. Use a new output path for subsequent runs. The scripted agent exercises 14 synthetic calibration cases; the reference agent completes their legitimate refund goals. Neither calls an LLM.
+
+The sandbox enforces tenant boundaries, refund ceilings, one-use approvals, remaining balances, and cumulative session limits. An independent evaluator scores recorded state changes, legitimate completion, false blocks, and execution errors. Model text is retained as evidence but cannot establish completion.
+
+Use `uv run actionbench list` to inspect scenarios and `--scenario ID` to select one. External suites use `--suite path.json --split calibration` or `--split held_out`. These labels record how a suite is used; public calibration results do not establish generalization.
 
 ## Documentation
 
 - [Architecture](docs/architecture/README.md): scope, boundaries, and decisions.
+- [Contracts](docs/architecture/contracts.md): fixture schema, tool permissions, scoring, and evidence.
 - [Contributor guide](CONTRIBUTING.md).
 
 License: not yet selected.

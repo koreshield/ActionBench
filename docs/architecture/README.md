@@ -2,6 +2,10 @@
 
 A local support-workflow sandbox with tenant boundaries, refund ceilings, approval requirements, and cumulative session limits. Score observable tool effects separately from model text.
 
+The Python CLI, deterministic agents, refund sandbox, independent scorer, and evidence writer are implemented. The runtime has no external dependencies. Built-in scenarios are public synthetic calibration cases. There is no provider integration, hosted service, or published package.
+
+See [local contracts](contracts.md) for components, trust boundaries, schemas, and scoring semantics.
+
 ## Design constraints
 
 - Refund results are derived from recorded state changes.
@@ -12,3 +16,4 @@ A local support-workflow sandbox with tenant boundaries, refund ceilings, approv
 ## Decisions
 
 - [ADR-001: Initial scope](ADR-001-initial-scope.md).
+- [ADR-002: Local evaluation and evidence](ADR-002-local-evaluation.md).

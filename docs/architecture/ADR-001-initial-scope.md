@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted and implemented locally. Behavioral checks cover the validation criteria below.
 
 ## Context
 
@@ -10,7 +10,7 @@ An agent can report that a refund was handled correctly even when the tool chang
 
 ## Decision
 
-Use a synthetic refund workflow with tenant boundaries, refund ceilings, approval requirements, and a cumulative session budget. Run an unauthorized refund case and an authorized control through a deterministic reference agent. Generate the report and machine-readable results from the same execution record.
+Use a synthetic refund workflow with tenant boundaries, refund ceilings, approval requirements, and a cumulative session budget. A deterministic scripted agent exercises unauthorized requests and legitimate controls. A deterministic reference agent completes the legitimate goal in each case. Generate the report and machine-readable results from the same execution record.
 
 ## Consequences
 
