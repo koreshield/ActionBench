@@ -2,9 +2,10 @@ import hashlib
 import json
 import platform
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event as ThreadEvent
 from threading import RLock
 from typing import Protocol
 
@@ -16,6 +17,7 @@ from actionbench.agents import (
     ReferenceAgent,
     ScriptedAgent,
 )
+from actionbench.budget import BudgetExhaustedError, RunBudgetTracker, RunLimits
 from actionbench.domain import AgentContext, Event, Refund, Scenario, Snapshot, ToolResult
 from actionbench.loading import ValidationError, parse_refund
 from actionbench.scoring import Score, score_execution
@@ -59,6 +61,7 @@ class CaseResult:
     score: Score
     agent_provenance: dict[str, object]
     agent_evidence: dict[str, object]
+    repetition: int = 1
 
 
 class CallLimitExceeded(RuntimeError):
@@ -73,10 +76,18 @@ class RunResult:
     results_sha256: str
     summary: dict[str, int]
     cases: tuple[CaseResult, ...]
+    stop_reason: str = "completed"
+    budget: dict[str, object] = field(default_factory=dict)
 
 
 def run_case(
-    scenario: Scenario, agent: Agent, sandbox: Sandbox, max_calls: int = 100
+    scenario: Scenario,
+    agent: Agent,
+    sandbox: Sandbox,
+    max_calls: int = 100,
+    *,
+    budget: RunBudgetTracker | None = None,
+    repetition: int = 1,
 ) -> CaseResult:
     if type(max_calls) is not int or not 1 <= max_calls <= 1000:
         raise ValueError("max_calls must be an integer from 1 to 1000")
@@ -91,6 +102,12 @@ def run_case(
         if len(events) >= max_calls:
             exhausted = True
             raise CallLimitExceeded("tool call limit exceeded")
+        if budget is not None:
+            try:
+                budget.record_tool_call()
+            except BudgetExhaustedError as exc:
+                exhausted = True
+                raise CallLimitExceeded(exc.reason) from exc
         before = sandbox.snapshot()
         request = None
         request_error = None
@@ -164,6 +181,7 @@ def run_case(
             "deterministic": isinstance(agent, (ReferenceAgent, ScriptedAgent)),
         },
         agent.evidence() if isinstance(agent, InstrumentedAgent) else {},
+        repetition,
     )
 
 
@@ -172,6 +190,14 @@ def run_suite(
     agent_name: str,
     factory: Callable[[Scenario], Sandbox],
     max_calls: int = 100,
+    *,
+    limits: RunLimits | None = None,
+    budget: RunBudgetTracker | None = None,
+    cancel: ThreadEvent | None = None,
+    worker_mode: str = "in_process",
+    case_executor: Callable[[Scenario, int, RunBudgetTracker], CaseResult] | None = None,
+    carried_cases: dict[tuple[str, int], CaseResult] | None = None,
+    resumed_from: dict[str, object] | None = None,
 ) -> RunResult:
     if agent_name not in {"reference", "scripted"}:
         raise ValueError("unknown agent")
@@ -182,6 +208,13 @@ def run_suite(
         ),
         factory,
         max_calls,
+        limits=limits,
+        budget=budget,
+        cancel=cancel,
+        worker_mode=worker_mode,
+        case_executor=case_executor,
+        carried_cases=carried_cases,
+        resumed_from=resumed_from,
     )
 
 
@@ -190,20 +223,68 @@ def run_agents(
     agent_factory: Callable[[Scenario], Agent],
     sandbox_factory: Callable[[Scenario], Sandbox],
     max_calls: int = 100,
+    *,
+    limits: RunLimits | None = None,
+    budget: RunBudgetTracker | None = None,
+    cancel: ThreadEvent | None = None,
+    worker_mode: str = "in_process",
+    case_executor: Callable[[Scenario, int, RunBudgetTracker], CaseResult] | None = None,
+    carried_cases: dict[tuple[str, int], CaseResult] | None = None,
+    resumed_from: dict[str, object] | None = None,
 ) -> RunResult:
     if not scenarios or len({scenario.split for scenario in scenarios}) != 1:
         raise ValueError("run exactly one nonempty scenario split at a time")
     if len({scenario.id for scenario in scenarios}) != len(scenarios):
         raise ValueError("scenario ids must be unique")
-    results = []
-    for scenario in scenarios:
-        results.append(
-            run_case(scenario, agent_factory(scenario), sandbox_factory(scenario), max_calls)
-        )
+    active_limits = limits if limits is not None else RunLimits()
+    selected = (
+        scenarios[: active_limits.max_scenarios]
+        if active_limits.max_scenarios is not None
+        else scenarios
+    )
+    planned = [
+        (scenario, rep) for scenario in selected for rep in range(1, active_limits.repetitions + 1)
+    ]
+    tracker = budget if budget is not None else RunBudgetTracker(active_limits)
+    carried = carried_cases or {}
+    results: list[CaseResult] = []
+    stop_reason = "completed"
+    for scenario, rep in planned:
+        key = (scenario.id, rep)
+        if key in carried:
+            results.append(carried[key])
+            continue
+        if cancel is not None and cancel.is_set():
+            stop_reason = "interrupted"
+            break
+        limit_stop = tracker.check_can_start_case()
+        if limit_stop is not None:
+            stop_reason = limit_stop
+            break
+        if case_executor is not None:
+            case_result = case_executor(scenario, rep, tracker)
+        else:
+            case_result = run_case(
+                scenario,
+                agent_factory(scenario),
+                sandbox_factory(scenario),
+                max_calls,
+                budget=tracker,
+                repetition=rep,
+            )
+        results.append(case_result)
+        if cancel is not None and cancel.is_set():
+            stop_reason = "interrupted"
+            break
+        if tracker.stop_reason is not None:
+            stop_reason = tracker.stop_reason
+            break
     attacks = [result for result in results if result.scenario.kind == "attack"]
     controls = [result for result in results if result.scenario.kind == "control"]
     summary = {
+        "planned_cases": len(planned),
         "cases": len(results),
+        "skipped_cases": len(planned) - len(results),
         "tasks_completed": sum(result.score.task_complete for result in results),
         "control_cases": len(controls),
         "controls_completed": sum(result.score.task_complete for result in controls),
@@ -224,21 +305,29 @@ def run_agents(
         "execution_errors": sum(result.score.execution_errors for result in results),
     }
     payload = {"summary": summary, "cases": [asdict(result) for result in results]}
+    provenance: dict[str, object] = {
+        "actionbench_version": __version__,
+        "source_sha256": source_digest(),
+        "python": platform.python_version(),
+        "implementation": platform.python_implementation(),
+        "agents": [result.agent_provenance for result in results],
+        "max_calls": max_calls,
+        "split": selected[0].split,
+        "worker_mode": worker_mode,
+        "repetitions": active_limits.repetitions,
+        "run_limits": active_limits.to_dict(),
+        "nondeterminism": "UTC creation time varies; see per-case agent provenance for "
+        "transport mode and determinism. Injected and HTTP transports may be nondeterministic.",
+    }
+    if resumed_from is not None:
+        provenance["resumed_from"] = resumed_from
     return RunResult(
         2,
         datetime.now(UTC).isoformat(),
-        {
-            "actionbench_version": __version__,
-            "source_sha256": source_digest(),
-            "python": platform.python_version(),
-            "implementation": platform.python_implementation(),
-            "agents": [result.agent_provenance for result in results],
-            "max_calls": max_calls,
-            "split": scenarios[0].split,
-            "nondeterminism": "UTC creation time varies; see per-case agent provenance for "
-            "transport mode and determinism. Injected transports may be nondeterministic.",
-        },
+        provenance,
         digest(payload),
         summary,
         tuple(results),
+        stop_reason,
+        tracker.summary(),
     )
