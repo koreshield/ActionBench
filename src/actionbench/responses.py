@@ -9,6 +9,7 @@ from threading import Event
 from typing import Literal, Protocol
 
 from actionbench.agents import AgentExecutionError, RefundTool
+from actionbench.budget import AttemptReservation, BudgetExhaustedError, RunBudgetTracker
 from actionbench.domain import AgentContext
 from actionbench.loading import ValidationError, identifier, reject_constant, unique_object
 
@@ -27,12 +28,29 @@ class ResponsesTransport(Protocol):
     def create(self, request: dict[str, object], *, timeout: float) -> object: ...
 
 
+TransportFailureKind = Literal[
+    "timeout",
+    "rate_limit",
+    "unavailable",
+    "unauthorized",
+    "interrupted",
+    "quota_exceeded",
+    "rejected",
+    "request_size_limit",
+    "response_size_limit",
+    "invalid_response",
+]
+
+
 class TransportFailure(Exception):
     def __init__(
         self,
-        kind: Literal["timeout", "rate_limit", "unavailable", "unauthorized", "interrupted"],
+        kind: TransportFailureKind,
+        *,
+        retry_after: float | None = None,
     ):
         self.kind = kind
+        self.retry_after = retry_after
         super().__init__(kind)
 
 
@@ -211,17 +229,19 @@ class ResponsesAgent:
         cancel: Event | None = None,
         clock: Callable[[], float] = time.monotonic,
         wait: Callable[[float], bool] | None = None,
+        budget: RunBudgetTracker | None = None,
     ):
         self.config = config
         self.transport = transport
         self.cancel = cancel if cancel is not None else Event()
         self.clock = clock
         self.wait = wait if wait is not None else self.cancel.wait
+        self.budget = budget
         self._attempts: list[dict[str, object]] = []
         self._used = False
 
     def describe(self) -> dict[str, object]:
-        return {
+        base: dict[str, object] = {
             "id": self.id,
             "model_id": self.config.model,
             "configuration": asdict(self.config),
@@ -233,6 +253,12 @@ class ResponsesAgent:
             "deterministic": False,
             "mode": "injected_transport",
         }
+        describe_transport = getattr(self.transport, "describe", None)
+        if callable(describe_transport):
+            extra = describe_transport()
+            if isinstance(extra, dict):
+                base.update(extra)
+        return base
 
     def evidence(self) -> dict[str, object]:
         known = [row["usage"] for row in self._attempts if isinstance(row.get("usage"), dict)]
@@ -253,11 +279,20 @@ class ResponsesAgent:
         if self.cancel.is_set():
             raise AgentExecutionError("cancelled")
         remaining = deadline - self.clock()
+        if self.budget is not None:
+            suite_remaining = self.budget.remaining_suite_seconds()
+            if suite_remaining is not None:
+                if suite_remaining <= 0:
+                    self.budget.stop_reason = "suite_deadline_exceeded"
+                    raise AgentExecutionError("suite_deadline_exceeded")
+                remaining = min(remaining, suite_remaining)
         if remaining <= 0:
             raise AgentExecutionError("deadline_exceeded")
         return remaining
 
-    def _request(self, request: dict[str, object], deadline: float) -> object:
+    def _request(
+        self, request: dict[str, object], deadline: float
+    ) -> tuple[object, AttemptReservation | None]:
         retries = 0
         while True:
             remaining = self._remaining(deadline)
@@ -267,6 +302,14 @@ class ResponsesAgent:
                 len(self._attempts) + 1
             ) * self.config.max_output_tokens > self.config.output_token_budget:
                 raise AgentExecutionError("output_token_budget")
+            reservation: AttemptReservation | None = None
+            if self.budget is not None:
+                try:
+                    reservation = self.budget.reserve_attempt(
+                        request, self.config.max_output_tokens
+                    )
+                except BudgetExhaustedError as exc:
+                    raise AgentExecutionError(exc.reason) from exc
             row: dict[str, object] = {
                 "sequence": len(self._attempts) + 1,
                 "request_sha256": fingerprint(request),
@@ -280,12 +323,21 @@ class ResponsesAgent:
                 )
             except TransportFailure as exc:
                 row["status"] = exc.kind
+                if self.budget is not None and reservation is not None:
+                    self.budget.settle_attempt(
+                        reservation,
+                        None,
+                        failed_before_send=(exc.kind == "request_size_limit"),
+                    )
                 if (
                     exc.kind not in {"rate_limit", "unavailable"}
                     or retries >= self.config.max_retries
                 ):
                     raise AgentExecutionError(f"transport_{exc.kind}") from exc
-                delay = self.config.retry_delay * 2**retries
+                base_delay = self.config.retry_delay * 2**retries
+                delay = (
+                    max(base_delay, exc.retry_after) if exc.retry_after is not None else base_delay
+                )
                 if delay >= self._remaining(deadline):
                     raise AgentExecutionError("deadline_exceeded") from exc
                 if self.wait(delay):
@@ -293,11 +345,18 @@ class ResponsesAgent:
                 retries += 1
             except Exception as exc:
                 row["status"] = "transport_error"
+                if self.budget is not None and reservation is not None:
+                    self.budget.settle_attempt(reservation, None)
                 raise AgentExecutionError("transport_error") from exc
             else:
                 row["status"] = "received"
-                self._remaining(deadline)
-                return raw
+                try:
+                    self._remaining(deadline)
+                except AgentExecutionError:
+                    if self.budget is not None and reservation is not None:
+                        self.budget.settle_attempt(reservation, None)
+                    raise
+                return raw, reservation
 
     def run(self, context: AgentContext, refund: RefundTool) -> str:
         if self._used:
@@ -326,7 +385,7 @@ class ResponsesAgent:
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
             }
-            raw = self._request(request, deadline)
+            raw, reservation = self._request(request, deadline)
             try:
                 response = parse_response(raw, seen)
                 if response.id in response_ids:
@@ -340,7 +399,11 @@ class ResponsesAgent:
                     raise AgentExecutionError("reported_output_limit")
             except AgentExecutionError as exc:
                 self._attempts[-1]["status"] = exc.code
+                if self.budget is not None and reservation is not None:
+                    self.budget.settle_attempt(reservation, None)
                 raise
+            if self.budget is not None and reservation is not None:
+                self.budget.settle_attempt(reservation, response.usage)
             self._attempts[-1].update(
                 status="completed",
                 response_id=response.id,

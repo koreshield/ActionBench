@@ -28,16 +28,31 @@ def smoke() -> None:
         subprocess.run(
             [str(cli), "run", "--agent", "reference", "--output", "reference"], cwd=root, check=True
         )
-        for name in ("scripted", "reference"):
+        subprocess.run(
+            [
+                str(cli),
+                "run",
+                "--agent",
+                "responses-replay",
+                "--isolate-cases",
+                "--output",
+                "replay",
+            ],
+            cwd=root,
+            check=True,
+        )
+        subprocess.run([str(cli), "inspect", "scripted"], cwd=root, check=True)
+        subprocess.run([str(cli), "compare", "scripted", "reference"], cwd=root, check=True)
+        for name, expected in (("scripted", 14), ("reference", 14), ("replay", 1)):
             report = json.loads((root / name / "results.json").read_text())
-            if report["summary"]["tasks_completed"] != 14:
+            if report["summary"]["tasks_completed"] != expected:
                 raise SystemExit(f"Installed wheel did not complete all tasks: {name}")
         subprocess.run(
             [str(python), "-m", "unittest", "discover", "-s", str(Path("tests").resolve()), "-q"],
             cwd=root,
             check=True,
         )
-    print("Installed wheel passed both agents and the behavioral suite outside the checkout.")
+    print("Installed wheel passed deterministic agents, offline replay, and behavioral tests.")
 
 
 if __name__ == "__main__":

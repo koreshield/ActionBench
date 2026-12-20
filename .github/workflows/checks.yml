@@ -30,6 +30,9 @@ jobs:
       - run: uv run --locked python -m unittest discover -s tests -v
       - run: uv run --locked actionbench run --output artifacts/scripted
       - run: uv run --locked actionbench run --agent reference --output artifacts/reference
+      - run: uv run --locked actionbench run --agent responses-replay --isolate-cases --output artifacts/replay
+      - run: uv run --locked actionbench inspect artifacts/scripted
+      - run: uv run --locked actionbench compare artifacts/scripted artifacts/reference
       - run: uv build
       - run: uv run --locked python tools/check_artifacts.py
       - run: uv run --locked python tools/smoke_wheel.py
