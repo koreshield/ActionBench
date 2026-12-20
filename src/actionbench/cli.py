@@ -2,6 +2,7 @@ import argparse
 import json
 import signal
 import sys
+import threading
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -166,10 +167,11 @@ def main(argv: list[str] | None = None) -> int:
                 else render_comparison_markdown(comparison)
             )
             if args.output is not None:
-                if args.output.exists() or args.output.is_symlink():
+                if args.output.is_symlink():
                     raise FileExistsError(f"output already exists: {args.output}")
                 args.output.parent.mkdir(parents=True, exist_ok=True)
-                args.output.write_text(rendered, encoding="utf-8")
+                with args.output.open("x", encoding="utf-8") as handle:
+                    handle.write(rendered)
                 print(f"Comparison written: {args.output.resolve()}")
             else:
                 print(rendered, end="")
@@ -200,10 +202,12 @@ def main(argv: list[str] | None = None) -> int:
         def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
             cancel.set()
 
-        prev_int = signal.getsignal(signal.SIGINT)
-        prev_term = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, _handle_signal)
-        signal.signal(signal.SIGTERM, _handle_signal)
+        is_main_thread = threading.current_thread() is threading.main_thread()
+        prev_int = signal.getsignal(signal.SIGINT) if is_main_thread else None
+        prev_term = signal.getsignal(signal.SIGTERM) if is_main_thread else None
+        if is_main_thread:
+            signal.signal(signal.SIGINT, _handle_signal)
+            signal.signal(signal.SIGTERM, _handle_signal)
 
         try:
             carried: dict[tuple[str, int], CaseResult] | None = None
@@ -360,8 +364,9 @@ def main(argv: list[str] | None = None) -> int:
                     resumed_from=resumed_from,
                 )
         finally:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
+            if is_main_thread:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
 
         write_run(run, output)
         summary = run.summary

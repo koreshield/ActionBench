@@ -15,4 +15,5 @@ coverage/
 AGENTS.md
 /docs/operations/
 /artifacts/
+.github/modernize/
 .mypy_cache/

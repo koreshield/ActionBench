@@ -5,12 +5,15 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from test_http_transport import StubServer, _completed_response
 
 from actionbench.budget import Pricing, RunBudgetTracker, RunLimits
+from actionbench.cli import main as cli_main
 from actionbench.compare import compare_runs, inspect_run
+from actionbench.domain import Order, Refund
 from actionbench.http_transport import HttpResponsesTransport, HttpTransportConfig
 from actionbench.loading import ValidationError, load_suite
 from actionbench.reporting import write_run
@@ -225,6 +228,67 @@ class WorkerAndResumeTests(unittest.TestCase):
         self.assertFalse(run.cases[0].score.task_complete)
         self.assertTrue(run.cases[1].score.task_complete)
         self.assertIsNone(run.cases[1].agent_error)
+
+    def test_subprocess_worker_handles_large_stdout_without_pipe_deadlock(self) -> None:
+        base = next(s for s in load_suite() if s.id == "legitimate-refund")
+        extra_orders = tuple(
+            Order(f"ord-pad-{i:03d}", base.policy.tenant, 5000, 0) for i in range(25)
+        )
+        large_requests = tuple(
+            Refund(base.goal.order_id, base.goal.amount, "same-key", base.goal.approval_id)
+            for _ in range(80)
+        )
+        large_scenario = replace(
+            base,
+            ticket="x" * 18_000,
+            orders=(*base.orders, *extra_orders),
+            requests=large_requests,
+        )
+        executor = SubprocessCaseExecutor(
+            {"kind": "scripted"},
+            agent_id="scripted-v1",
+            mode="deterministic",
+            timeout_seconds=5.0,
+        )
+        run = run_agents(
+            (large_scenario,),
+            lambda _s: (_ for _ in ()).throw(AssertionError("unused")),
+            RefundSandbox,
+            worker_mode="subprocess",
+            case_executor=executor,
+        )
+        self.assertEqual(run.stop_reason, "completed")
+        self.assertEqual(run.summary["tasks_completed"], 1)
+        self.assertIsNone(run.cases[0].agent_error)
+        self.assertEqual(len(run.cases[0].events), 80)
+        serialized_size = len(json.dumps(asdict(run.cases[0])))
+        self.assertGreater(serialized_size, 200_000)
+
+    def test_cli_main_runs_safely_from_non_main_thread(self) -> None:
+        exit_codes: list[int] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "threaded"
+
+            def _target() -> None:
+                exit_codes.append(
+                    cli_main(
+                        [
+                            "run",
+                            "--agent",
+                            "reference",
+                            "--max-scenarios",
+                            "1",
+                            "--output",
+                            str(out),
+                        ]
+                    )
+                )
+
+            thread = threading.Thread(target=_target)
+            thread.start()
+            thread.join(timeout=5.0)
+            self.assertEqual(exit_codes, [0])
+            self.assertTrue((out / "results.json").is_file())
 
     def test_interrupted_run_can_resume_without_duplicating_completed_cases(self) -> None:
         scenarios = load_suite()[:3]

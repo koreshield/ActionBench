@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from threading import Event as ThreadEvent
+from threading import Thread
 
 from actionbench.agents import Agent, ReferenceAgent, ScriptedAgent
 from actionbench.budget import Pricing, RunBudgetTracker, RunLimits
@@ -164,13 +166,16 @@ class SubprocessCaseExecutor:
                     scenario, self.agent_id, self.mode, "suite_deadline_exceeded", repetition
                 )
             effective_timeout = min(effective_timeout, remaining_suite + 1.0)
+        child_limits = tracker.limits.to_dict()
+        if remaining_suite is not None:
+            child_limits["suite_deadline_seconds"] = max(0.001, float(remaining_suite))
         payload = json.dumps(
             {
                 "scenario": asdict(scenario),
                 "agent": self.agent_spec,
                 "max_calls": self.max_calls,
                 "repetition": repetition,
-                "limits": tracker.limits.to_dict(),
+                "limits": child_limits,
                 "initial_counters": tracker.snapshot_counters(),
             },
             separators=(",", ":"),
@@ -181,24 +186,58 @@ class SubprocessCaseExecutor:
             [sys.executable, "-m", "actionbench.worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=self.env if self.env is not None else os.environ.copy(),
         )
         assert proc.stdin is not None
         assert proc.stdout is not None
-        assert proc.stderr is not None
-        try:
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.close()
-            except OSError:
-                _terminate_process(proc)
-                return _synthetic_error_case(
-                    scenario, self.agent_id, self.mode, "worker_crashed", repetition
-                )
+        stdin_pipe = proc.stdin
+        stdout_pipe = proc.stdout
 
-            deadline = time.monotonic() + effective_timeout
+        stdout_chunks: list[bytes] = []
+        oversized = ThreadEvent()
+        write_failed = ThreadEvent()
+
+        def _write_stdin() -> None:
+            try:
+                stdin_pipe.write(payload)
+            except OSError:
+                write_failed.set()
+            finally:
+                with contextlib.suppress(OSError):
+                    stdin_pipe.close()
+
+        def _drain_stdout() -> None:
+            total = 0
+            try:
+                while True:
+                    chunk = stdout_pipe.read(min(65_536, MAX_RESULT_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_RESULT_BYTES:
+                        oversized.set()
+                        break
+                    stdout_chunks.append(chunk)
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    stdout_pipe.close()
+
+        writer = Thread(target=_write_stdin, daemon=True)
+        reader = Thread(target=_drain_stdout, daemon=True)
+        writer.start()
+        reader.start()
+
+        deadline = time.monotonic() + effective_timeout
+        try:
             while proc.poll() is None:
+                if oversized.is_set():
+                    _terminate_process(proc)
+                    return _synthetic_error_case(
+                        scenario, self.agent_id, self.mode, "worker_crashed", repetition
+                    )
                 if self.cancel is not None and self.cancel.is_set():
                     _terminate_process(proc)
                     return _synthetic_error_case(
@@ -209,13 +248,13 @@ class SubprocessCaseExecutor:
                     return _synthetic_error_case(
                         scenario, self.agent_id, self.mode, "worker_timeout", repetition
                     )
-                time.sleep(0.05)
-
-            raw_stdout = proc.stdout.read(MAX_RESULT_BYTES + 1)
+                time.sleep(0.02)
         finally:
-            proc.stdout.close()
-            proc.stderr.close()
-        if proc.returncode != 0 or len(raw_stdout) > MAX_RESULT_BYTES:
+            writer.join(timeout=1.0)
+            reader.join(timeout=2.0)
+
+        raw_stdout = b"".join(stdout_chunks)
+        if proc.returncode != 0 or oversized.is_set() or write_failed.is_set():
             return _synthetic_error_case(
                 scenario, self.agent_id, self.mode, "worker_crashed", repetition
             )

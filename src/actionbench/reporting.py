@@ -61,7 +61,9 @@ def render_markdown(run: RunResult) -> str:
                     f"total={confirmed.get('total_tokens', 0)}; "
                     f"unknown-usage attempts: {unknown_attempts}."
                 )
-            if confirmed_usd is not None:
+            if isinstance(confirmed_usd, (int, float)) and isinstance(
+                unconfirmed_usd, (int, float)
+            ):
                 budget_text = f"; cap: ${max_usd:.6f}" if isinstance(max_usd, (int, float)) else ""
                 lines.append(
                     f"- Cost accounting (USD): confirmed=${confirmed_usd:.6f}, "

@@ -4,8 +4,11 @@ import math
 import os
 import re
 import ssl
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from actionbench import __version__
@@ -35,7 +38,13 @@ def _parse_retry_after(value: str | None) -> float | None:
     try:
         seconds = float(stripped)
     except ValueError:
-        return None
+        try:
+            retry_at = parsedate_to_datetime(stripped)
+        except (TypeError, ValueError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = (retry_at - datetime.now(UTC)).total_seconds()
     if not math.isfinite(seconds) or seconds <= 0 or seconds > 3600:
         return None
     return seconds
@@ -60,10 +69,20 @@ def _is_quota_error(body: bytes) -> bool:
     )
 
 
-def _read_bounded(response: http.client.HTTPResponse, limit: int) -> bytes:
+def _read_bounded(
+    response: http.client.HTTPResponse,
+    limit: int,
+    deadline: float,
+    connection: http.client.HTTPConnection,
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TransportFailure("timeout")
+        if connection.sock is not None:
+            connection.sock.settimeout(remaining)
         chunk = response.read(min(65_536, limit + 1 - total))
         if not chunk:
             break
@@ -213,12 +232,18 @@ class HttpResponsesTransport:
                 timeout=float(timeout),
             )
 
+        deadline = time.monotonic() + float(timeout)
         try:
             connection.request("POST", self._path, body=payload, headers=headers)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportFailure("timeout")
+            if connection.sock is not None:
+                connection.sock.settimeout(remaining)
             response = connection.getresponse()
             status = response.status
             retry_after = _parse_retry_after(response.getheader("Retry-After"))
-            body = _read_bounded(response, self.config.max_response_bytes)
+            body = _read_bounded(response, self.config.max_response_bytes, deadline, connection)
         except TransportFailure:
             raise
         except TimeoutError as exc:

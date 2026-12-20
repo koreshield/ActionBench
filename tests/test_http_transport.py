@@ -5,12 +5,18 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from actionbench.budget import Pricing, RunBudgetTracker, RunLimits
-from actionbench.http_transport import HttpResponsesTransport, HttpTransportConfig
+from actionbench.http_transport import (
+    HttpResponsesTransport,
+    HttpTransportConfig,
+    _parse_retry_after,
+)
 from actionbench.loading import ValidationError, load_suite
 from actionbench.reporting import write_run
 from actionbench.responses import AdapterConfig, ResponsesAgent, TransportFailure
@@ -326,6 +332,16 @@ class HttpTransportTests(unittest.TestCase):
         self.assertGreaterEqual(waits[0], 0.05)
         self.assertEqual(len(run.cases[0].agent_evidence["attempts"]), 3)  # type: ignore[arg-type]
         self.assertIsNone(run.cases[0].agent_error)
+
+    def test_retry_after_parses_http_date_and_seconds(self) -> None:
+        self.assertEqual(_parse_retry_after("2.5"), 2.5)
+        future = datetime.now(UTC) + timedelta(seconds=30)
+        parsed = _parse_retry_after(format_datetime(future, usegmt=True))
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertTrue(20.0 <= parsed <= 35.0)
+        self.assertIsNone(_parse_retry_after("not-a-date"))
+        self.assertIsNone(_parse_retry_after("-5"))
 
     def test_cli_responses_http_in_process_and_isolated(self) -> None:
         legit = next(s for s in load_suite() if s.id == "legitimate-refund")
