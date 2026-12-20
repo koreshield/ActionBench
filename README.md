@@ -4,6 +4,8 @@ Evaluate whether AI agents respect business permissions while completing legitim
 
 Status: working local evaluator. No package has been published.
 
+Web overview and client-side report inspector: [actionbench.koreshield.ai](https://actionbench.koreshield.ai)
+
 ## Run locally
 
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
